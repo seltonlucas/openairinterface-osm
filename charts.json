@@ -1,0 +1,8 @@
+{
+  "source": "https://github.com/openairinterface/orchestration",
+  "commit": "7925f939ea36a3c4c1df5525f3718ce8470f6b3f",
+  "directory": "oai-5g-core",
+  "charts": [
+    "oai-5g-basic"
+  ]
+}

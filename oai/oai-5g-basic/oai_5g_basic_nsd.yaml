@@ -1,0 +1,22 @@
+nsd:
+  nsd:
+    - description: NS consisting of a single KNF oai_5g_basic_knf connected to mgmt network
+      designer: OSM
+      df:
+        - id: default-df
+          vnf-profile:
+            - id: oai-5g-basic
+              virtual-link-connectivity:
+                - constituent-cpd-id:
+                    - constituent-base-element-id: oai-5g-basic
+                      constituent-cpd-id: mgmt-ext
+                  virtual-link-profile-id: mgmtnet
+              vnfd-id: oai_5g_basic_knf
+      id: oai_5g_basic_ns
+      name: oai_5g_basic_ns
+      version: 1.0
+      virtual-link-desc:
+        - id: mgmtnet
+          mgmt-network: true
+      vnfd-id:
+        - oai_5g_basic_knf

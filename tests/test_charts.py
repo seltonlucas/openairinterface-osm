@@ -1,0 +1,261 @@
+"""Offline checks of the Helm repository in packages/ and of the tool that builds it."""
+import hashlib
+import io
+import json
+import shutil
+import subprocess
+import tarfile
+import tempfile
+import unittest
+from pathlib import Path
+
+import yaml
+
+from scripts import odim_charts as charts
+
+ROOT = Path(__file__).resolve().parents[1]
+COMMIT = "0123456789abcdef0123456789abcdef01234567"
+# What the cluster P1 builds (microk8s 1.26) serves. A chart that starts to need anything else would fail at the first deployment.
+SERVED_BY_1_26 = {
+    ("v1", "ConfigMap"),
+    ("v1", "Secret"),
+    ("v1", "Service"),
+    ("v1", "ServiceAccount"),
+    ("v1", "PersistentVolumeClaim"),
+    ("apps/v1", "Deployment"),
+    ("apps/v1", "StatefulSet"),
+    ("batch/v1", "Job"),
+    ("rbac.authorization.k8s.io/v1", "Role"),
+    ("rbac.authorization.k8s.io/v1", "RoleBinding"),
+    ("k8s.cni.cncf.io/v1", "NetworkAttachmentDefinition"),
+}
+
+
+def add(archive, name, text):
+    data = text.encode("utf-8")
+    info = tarfile.TarInfo(name)
+    info.size = len(data)
+    archive.addfile(info, io.BytesIO(data))
+
+
+def write_package(directory, chart, version="v1.0", dependencies=(), embed="directory", inner_name=None):
+    """A package file that looks like helm's: <chart>/Chart.yaml, with the dependencies below <chart>/charts/."""
+    meta = {"apiVersion": "v2", "name": inner_name or chart, "version": version}
+    if dependencies:
+        meta["dependencies"] = [{"name": name, "version": version} for name in dependencies]
+    path = Path(directory) / ("%s-%s.tgz" % (chart, version))
+    with tarfile.open(path, "w:gz") as archive:
+        add(archive, chart + "/Chart.yaml", yaml.safe_dump(meta))
+        add(archive, chart + "/values.yaml", "{}\n")
+        for name in dependencies if embed else ():
+            if embed == "directory":
+                add(archive, "%s/charts/%s/Chart.yaml" % (chart, name), "name: " + name + "\n")
+            else:
+                add(archive, "%s/charts/%s-%s.tgz" % (chart, name, version), "x")
+    return path
+
+
+def write_index(directory, chart, version, package, digest=None, urls=None):
+    entry = {"apiVersion": "v2", "name": chart, "version": version, "urls": urls or [package.name],
+             "digest": digest or hashlib.sha256(package.read_bytes()).hexdigest()}
+    (Path(directory) / "index.yaml").write_text(yaml.safe_dump({"apiVersion": "v1", "entries": {chart: [entry]}}), encoding="utf-8")
+
+
+def write_pin(root, names=("demo",), commit=COMMIT, **more):
+    pin = {"source": "https://example.test/charts", "commit": commit, "directory": "core", "charts": list(names)}
+    pin.update(more)
+    (Path(root) / "charts.json").write_text(json.dumps(pin), encoding="utf-8")
+
+
+class Scratch(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.base = Path(scratch.name)
+        self.root = self.base / "repo"
+        (self.root / "packages").mkdir(parents=True)
+
+
+class RepositoryTests(unittest.TestCase):
+    def test_the_packages_match_the_pin_and_the_index(self):
+        self.assertEqual(charts.check(ROOT), [])
+
+    def test_the_pin_is_valid(self):
+        self.assertEqual(set(charts.load_pin(ROOT)), {"source", "commit", "directory", "charts"})
+
+
+class PinTests(Scratch):
+    def test_a_bad_pin_is_refused(self):
+        cases = {
+            "short commit": {"commit": "abc123"},
+            "directory outside the source": {"directory": "../x"},
+            "absolute directory": {"directory": "/etc"},
+            "no charts": {"charts": []},
+            "duplicate charts": {"charts": ["a", "a"]},
+            "bad chart name": {"charts": ["Bad Name"]},
+            "source without https": {"source": "http://example.test/c"},
+            "extra key": {"extra": "x"},
+        }
+        for label, more in cases.items():
+            with self.subTest(label):
+                write_pin(self.root, **more)
+                with self.assertRaises(charts.ChartError):
+                    charts.load_pin(self.root)
+
+    def test_a_missing_pin_is_refused(self):
+        with self.assertRaises(charts.ChartError):
+            charts.load_pin(self.root)
+
+
+class CheckTests(Scratch):
+    def setUp(self):
+        super().setUp()
+        write_pin(self.root)
+        self.packages = self.root / "packages"
+
+    def good(self, **options):
+        package = write_package(self.packages, "demo", dependencies=("sub",), **options)
+        write_index(self.packages, "demo", "v1.0", package)
+        return package
+
+    def problems(self):
+        return " | ".join(charts.check(self.root))
+
+    def test_a_consistent_repository_has_no_problem(self):
+        self.good()
+        self.assertEqual(charts.check(self.root), [])
+
+    def test_dependencies_may_be_embedded_as_archives(self):
+        self.good(embed="archive")
+        self.assertEqual(charts.check(self.root), [])
+
+    def test_a_wrong_digest_in_the_index_is_reported(self):
+        package = write_package(self.packages, "demo")
+        write_index(self.packages, "demo", "v1.0", package, digest="0" * 64)
+        self.assertIn("digest", self.problems())
+
+    def test_a_stray_package_is_reported(self):
+        self.good()
+        write_package(self.packages, "other")
+        self.assertIn("not listed", self.problems())
+
+    def test_a_missing_package_is_reported(self):
+        self.good().unlink()
+        self.assertIn("missing", self.problems())
+
+    def test_a_dependency_that_is_not_inside_the_package_is_reported(self):
+        self.good(embed=None)
+        self.assertIn("dependency sub", self.problems())
+
+    def test_a_package_whose_chart_has_another_name_is_reported(self):
+        package = write_package(self.packages, "demo", inner_name="renamed")
+        write_index(self.packages, "demo", "v1.0", package)
+        self.assertIn("disagrees", self.problems())
+
+    def test_a_url_that_is_not_a_bare_file_name_is_reported(self):
+        package = write_package(self.packages, "demo")
+        write_index(self.packages, "demo", "v1.0", package, urls=["https://example.test/demo-v1.0.tgz"])
+        self.assertIn("bare package file name", self.problems())
+
+    def test_the_index_and_the_pin_must_list_the_same_charts(self):
+        self.good()
+        write_pin(self.root, names=("demo", "second"))
+        self.assertIn("charts.json lists", self.problems())
+
+    def test_a_missing_index_is_reported(self):
+        self.assertIn("index.yaml", self.problems())
+
+
+class FakeHelm:
+    """Stands in for git and helm: records the calls and writes what helm would write."""
+
+    def __init__(self, head=COMMIT, dirty="", fail=None):
+        self.head, self.dirty, self.fail, self.calls = head, dirty, fail, []
+
+    def __call__(self, command, cwd=None):
+        self.calls.append((command, cwd))
+        if command[0] == "git":
+            return (0, self.head + "\n") if "rev-parse" in command else (0, self.dirty)
+        if command[1] == "package":
+            if self.fail == "package":
+                return 1, "boom"
+            chart = command[2]
+            assert (Path(cwd) / chart / "Chart.yaml").is_file(), "helm must run where the chart is"
+            write_package(command[command.index("--destination") + 1], chart, "v2.2", dependencies=("sub",))
+            return 0, ""
+        if command[1:3] == ["repo", "index"]:
+            if self.fail == "index":
+                return 1, "boom"
+            directory = Path(command[3])
+            package = sorted(directory.glob("*.tgz"))[0]
+            write_index(directory, package.name.rsplit("-", 1)[0], "v2.2", package)
+            return 0, ""
+        raise AssertionError("unexpected command %r" % (command,))
+
+
+class BuildTests(Scratch):
+    def setUp(self):
+        super().setUp()
+        self.source = self.base / "upstream"
+        (self.source / "core" / "demo").mkdir(parents=True)
+        (self.source / "core" / "demo" / "Chart.yaml").write_text("name: demo\n", encoding="utf-8")
+        write_pin(self.root)
+        stale = write_package(self.root / "packages", "demo", "v1.0")
+        write_index(self.root / "packages", "demo", "v1.0", stale)
+        self.before = self.snapshot()
+
+    def snapshot(self):
+        return {item.name: item.read_bytes() for item in (self.root / "packages").iterdir()}
+
+    def test_build_replaces_the_packages_and_the_index(self):
+        names = charts.build(self.source, self.root, runner=FakeHelm())
+        self.assertEqual(names, ["demo-v2.2.tgz"])
+        self.assertEqual(sorted(self.snapshot()), ["demo-v2.2.tgz", "index.yaml"])
+        self.assertEqual(charts.check(self.root), [])
+
+    def test_build_works_on_a_copy_and_leaves_the_checkout_alone(self):
+        fake = FakeHelm()
+        charts.build(self.source, self.root, runner=fake)
+        directories = [Path(cwd).resolve() for command, cwd in fake.calls if command[0] != "git" and cwd]
+        self.assertTrue(directories)
+        self.assertFalse(any(item.is_relative_to(self.source.resolve()) for item in directories), "helm ran inside the checkout")
+
+    def test_a_checkout_at_another_commit_is_refused_before_helm_runs(self):
+        fake = FakeHelm(head="f" * 40)
+        with self.assertRaises(charts.ChartError) as caught:
+            charts.build(self.source, self.root, runner=fake)
+        self.assertIn("pins", str(caught.exception))
+        self.assertEqual(self.snapshot(), self.before)
+        self.assertTrue(all(command[0] == "git" for command, _ in fake.calls), "helm must not run")
+
+    def test_a_checkout_with_changes_is_refused(self):
+        with self.assertRaises(charts.ChartError):
+            charts.build(self.source, self.root, runner=FakeHelm(dirty=" M demo/values.yaml\n"))
+        self.assertEqual(self.snapshot(), self.before)
+
+    def test_a_failed_helm_leaves_the_packages_as_they_were(self):
+        for stage in ("package", "index"):
+            with self.subTest(stage):
+                with self.assertRaises(charts.ChartError):
+                    charts.build(self.source, self.root, runner=FakeHelm(fail=stage))
+                self.assertEqual(self.snapshot(), self.before)
+
+
+@unittest.skipUnless(shutil.which("helm"), "helm is not installed")
+class RenderTests(unittest.TestCase):
+    def test_every_chart_renders_and_needs_only_objects_kubernetes_1_26_serves(self):
+        packages = sorted((ROOT / "packages").glob("*.tgz"))
+        self.assertTrue(packages)
+        for package in packages:
+            with self.subTest(package=package.name):
+                done = subprocess.run(["helm", "template", "check", str(package), "--kube-version", "v1.26.0"],
+                                      capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120)
+                self.assertEqual(done.returncode, 0, done.stderr[-400:])
+                documents = [item for item in yaml.safe_load_all(done.stdout) if item]
+                self.assertTrue(documents, "the chart renders nothing")
+                used = {(item.get("apiVersion"), item.get("kind")) for item in documents}
+                self.assertEqual(sorted(used - SERVED_BY_1_26, key=str), [], "objects outside what microk8s 1.26 serves")
+
+
+if __name__ == "__main__":
+    unittest.main()

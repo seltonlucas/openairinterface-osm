@@ -1,4 +1,5 @@
 """Offline checks of the Helm repository in packages/ and of the tool that builds it."""
+import ast
 import hashlib
 import io
 import json
@@ -255,10 +256,19 @@ class MysqlStartTests(unittest.TestCase):
     """MySQL 9 initialises its data directory before it answers a ping. On the lab's VMs that took longer than the chart's 50 s plus
     three failed liveness probes, and the kill in the middle left a data directory MySQL can no longer start from."""
 
-    def test_params_give_mysql_time_to_initialise(self):
+    def test_params_give_mysql_at_least_the_ns_monitor_deadline(self):
+        """On oai01 the first start answered after 469 s with the images already cached; a fresh VM pulls them at the same time and is
+        slower. With a delay as long as the NS monitor's deadline, a slow first start ends as a monitor timeout, never as a corrupt database."""
         delay = kdu_values().get("mysql", {}).get("livenessProbe", {}).get("initialDelaySeconds")
         self.assertIsInstance(delay, int, "params.yaml must set mysql.livenessProbe.initialDelaySeconds")
-        self.assertGreaterEqual(delay, 300)
+        tree = ast.parse((ROOT / "scripts" / "odim_ns.py").read_text(encoding="utf-8"))
+        deadlines = [keyword.value.value for node in ast.walk(tree) if isinstance(node, ast.Call) and getattr(node.func, "attr", "") == "add_argument"
+                     and node.args and isinstance(node.args[0], ast.Constant) and node.args[0].value == "--timeout"
+                     for keyword in node.keywords if keyword.arg == "default"]
+        self.assertEqual(len(deadlines), 1, "the NS monitor's --timeout default was not found")
+        workflow = (ROOT / ".github" / "workflows" / "deploy.yaml").read_text(encoding="utf-8")
+        self.assertNotIn("--timeout", workflow, "the deploy workflow sets the NS monitor deadline itself: compare the MySQL delay with that")
+        self.assertGreaterEqual(delay, deadlines[0])
 
     def test_the_packaged_mysql_chart_reads_the_delay_from_its_values(self):
         with tarfile.open(ROOT / "packages" / "oai-5g-basic-v2.2.tgz") as archive:

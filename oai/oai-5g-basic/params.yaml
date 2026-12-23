@@ -1,6 +1,6 @@
 # The NS configuration: it maps the management network of the NS to a network of the VIM account and sets chart values.
-# MySQL gets 600 s before its liveness probe starts. Its first start initialises the data directory, which took longer than the
-# chart's 50 s plus three failed probes on the lab's VMs, and a kill in the middle leaves a data directory MySQL cannot start from.
+# MySQL's liveness probe waits as long as the NS monitor (900 s). Its first start initialises the data directory, which took 469 s
+# on a lab VM that already had the images, and a kill in the middle leaves a data directory MySQL cannot start from.
 vld:
   - name: mgmtnet
     vim-network-name: internal
@@ -11,4 +11,4 @@ additionalParamsForVnf:
         additionalParams:
           mysql:
             livenessProbe:
-              initialDelaySeconds: 600
+              initialDelaySeconds: 900

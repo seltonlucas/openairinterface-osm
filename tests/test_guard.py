@@ -138,16 +138,25 @@ class ProcessDeadlineTests(unittest.TestCase):
         from pathlib import Path
         import subprocess
         import sys
+        import time
         child = "import subprocess,sys,time; p=subprocess.Popen([sys.executable,\"-c\",\"import time; time.sleep(60)\"]); print(p.pid,flush=True); time.sleep(60)"
+        started = time.monotonic()
         with self.assertRaises(subprocess.TimeoutExpired) as caught:
             guard.run_bounded([sys.executable, "-c", child], timeout=0.2, capture_output=True, text=True, env=dict(os.environ))
+        self.assertLess(time.monotonic() - started, 10, "the probe outlived its deadline: its process group was not killed")
         pid = int(caught.exception.output.strip())
         stat = Path("/proc") / str(pid) / "stat"
-        try:
-            state = stat.read_text().split()[2]
-        except (FileNotFoundError, ProcessLookupError):
-            state = None
-        self.assertIn(state, [None, "Z"])
+        # SIGKILL lands asynchronously: just after the kill the grandchild may still run, or be dead but not yet released (X).
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                state = stat.read_text().split()[2]
+            except (FileNotFoundError, ProcessLookupError):
+                state = None
+            if state in (None, "Z", "X") or time.monotonic() > deadline:
+                break
+            time.sleep(0.05)
+        self.assertIn(state, [None, "Z", "X"])
 
 
 

@@ -24,7 +24,7 @@ Set them under Settings > Secrets and variables > Actions.
 |---|---|---|
 | `cluster_ip` | required | Address of the cluster node. |
 | `cluster_name` | required | The name of both the VIM account and the cluster registration in OSM. It identifies everything the experiment creates, and the teardown finds it by this name. |
-| `config_base64` | required | The NS configuration (OSM `vld`, and `additionalParamsForVnf` for chart values), base64-encoded. `oai/oai-5g-basic/params.yaml` is the minimal one. |
+| `config_base64` | required | The NS configuration (OSM `vld`, and `additionalParamsForVnf` for chart values), base64-encoded. Start from `oai/oai-5g-basic/params.yaml`. |
 | `experiment_id` | run id | Names the run `ODIM-<id>`. |
 | `minimum_ready_nodes` | `1` | Nodes that must be Ready. |
 | `readiness_timeout_s` | `900` | Deadline of the readiness gate in seconds. |
@@ -97,3 +97,4 @@ The token is a fine-grained token with Actions read and write on this repository
 | The monitor times out | The NS is stuck. Look at `ns-readiness.json`; then look at the pods of the cluster (not ready for lack of CPU or memory, image pulls) and at whether OSM can reach the Helm repository. | Tear down with `force`, then rerun. |
 | OSM cannot add the Helm repository or find the chart | GitHub Pages is not enabled for this repository, or `packages/` is not on the published branch. | Enable Pages for `main` and `/`, then open `https://<owner>.github.io/<repository>/packages/index.yaml` in a browser. |
 | The gate fails | See the readiness reasons in the P1 pipeline guide. | |
+| The monitor times out and the MySQL pod restarts with `data files are corrupt` | MySQL was killed by its liveness probe during its first start. | Keep the MySQL liveness delay of `params.yaml`, tear down and deploy again. |

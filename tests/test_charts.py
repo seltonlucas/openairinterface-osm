@@ -1,4 +1,5 @@
 """Offline checks of the Helm repository in packages/ and of the tool that builds it."""
+import ast
 import hashlib
 import io
 import json
@@ -65,6 +66,16 @@ def write_pin(root, names=("demo",), commit=COMMIT, **more):
     pin = {"source": "https://example.test/charts", "commit": commit, "directory": "core", "charts": list(names)}
     pin.update(more)
     (Path(root) / "charts.json").write_text(json.dumps(pin), encoding="utf-8")
+
+
+def kdu_values(kdu="oai-5g-basic"):
+    """The chart values that params.yaml hands to OSM for one KDU (OSM passes them to helm as a values file)."""
+    params = yaml.safe_load((ROOT / "oai" / "oai-5g-basic" / "params.yaml").read_text(encoding="utf-8")) or {}
+    for vnf in params.get("additionalParamsForVnf") or []:
+        for item in vnf.get("additionalParamsForKdu") or []:
+            if item.get("kdu_name") == kdu:
+                return item.get("additionalParams") or {}
+    return {}
 
 
 class Scratch(unittest.TestCase):
@@ -241,6 +252,32 @@ class BuildTests(Scratch):
                 self.assertEqual(self.snapshot(), self.before)
 
 
+class MysqlStartTests(unittest.TestCase):
+    """MySQL 9 initialises its data directory before it answers a ping. On the lab's VMs that took longer than the chart's 50 s plus
+    three failed liveness probes, and the kill in the middle left a data directory MySQL can no longer start from."""
+
+    def test_params_give_mysql_at_least_the_ns_monitor_deadline(self):
+        """On oai01 the first start answered after 469 s with the images already cached; a fresh VM pulls them at the same time and is
+        slower. With a delay as long as the NS monitor's deadline, a slow first start ends as a monitor timeout, never as a corrupt database."""
+        delay = kdu_values().get("mysql", {}).get("livenessProbe", {}).get("initialDelaySeconds")
+        self.assertIsInstance(delay, int, "params.yaml must set mysql.livenessProbe.initialDelaySeconds")
+        tree = ast.parse((ROOT / "scripts" / "odim_ns.py").read_text(encoding="utf-8"))
+        deadlines = [keyword.value.value for node in ast.walk(tree) if isinstance(node, ast.Call) and getattr(node.func, "attr", "") == "add_argument"
+                     and node.args and isinstance(node.args[0], ast.Constant) and node.args[0].value == "--timeout"
+                     for keyword in node.keywords if keyword.arg == "default"]
+        self.assertEqual(len(deadlines), 1, "the NS monitor's --timeout default was not found")
+        workflow = (ROOT / ".github" / "workflows" / "deploy.yaml").read_text(encoding="utf-8")
+        self.assertNotIn("--timeout", workflow, "the deploy workflow sets the NS monitor deadline itself: compare the MySQL delay with that")
+        self.assertGreaterEqual(delay, deadlines[0])
+
+    def test_the_packaged_mysql_chart_reads_the_delay_from_its_values(self):
+        with tarfile.open(ROOT / "packages" / "oai-5g-basic-v2.2.tgz") as archive:
+            template = archive.extractfile("oai-5g-basic/charts/mysql/templates/deployment.yaml").read().decode("utf-8")
+            parent = yaml.safe_load(archive.extractfile("oai-5g-basic/Chart.yaml").read())
+        self.assertIn("initialDelaySeconds: {{ .Values.livenessProbe.initialDelaySeconds }}", template)
+        self.assertIn("mysql", [item.get("name") for item in parent.get("dependencies") or []])
+
+
 @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
 class RenderTests(unittest.TestCase):
     def test_every_chart_renders_and_needs_only_objects_kubernetes_1_26_serves(self):
@@ -256,6 +293,20 @@ class RenderTests(unittest.TestCase):
                 used = {(item.get("apiVersion"), item.get("kind")) for item in documents}
                 self.assertEqual(sorted(used - SERVED_BY_1_26, key=str), [], "objects outside what microk8s 1.26 serves")
 
+
+    def test_the_params_reach_the_rendered_mysql_probe(self):
+        values = kdu_values()
+        expected = values.get("mysql", {}).get("livenessProbe", {}).get("initialDelaySeconds")
+        self.assertIsNotNone(expected, "params.yaml sets no mysql liveness delay")
+        with tempfile.TemporaryDirectory() as scratch:
+            path = Path(scratch) / "values.yaml"
+            path.write_text(yaml.safe_dump(values), encoding="utf-8")
+            done = subprocess.run(["helm", "template", "check", str(ROOT / "packages" / "oai-5g-basic-v2.2.tgz"), "--kube-version", "v1.26.0",
+                                   "-f", str(path)], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120)
+        self.assertEqual(done.returncode, 0, done.stderr[-400:])
+        probes = [container.get("livenessProbe") or {} for item in yaml.safe_load_all(done.stdout) if item and item.get("kind") == "Deployment"
+                  for container in item["spec"]["template"]["spec"]["containers"] if container.get("image", "").startswith("docker.io/mysql")]
+        self.assertEqual([probe.get("initialDelaySeconds") for probe in probes], [expected])
 
 if __name__ == "__main__":
     unittest.main()

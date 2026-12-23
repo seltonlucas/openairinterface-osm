@@ -35,4 +35,4 @@ The chart pins the OAI functions to `v2.2.0`, MySQL to `9.0.1` and the UPF init 
 | `busybox:latest` (MySQL init container) | chart values | `mysql.busybox.tag` |
 | `oaisoftwarealliance/ims:latest` | the chart template | a change to the chart |
 
-Chart values go under `additionalParamsForVnf` in the NS configuration; see `oai/oai-5g-basic/params.yaml`.
+Chart values go under `additionalParamsForVnf` in the NS configuration; see `oai/oai-5g-basic/params.yaml`, which also gives MySQL time for its first start.

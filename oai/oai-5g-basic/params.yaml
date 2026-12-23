@@ -1,13 +1,14 @@
-# The minimal NS configuration: it only maps the management network of the NS to a network of the VIM account.
-# Chart values go under additionalParamsForVnf, for example:
-#   additionalParamsForVnf:
-#     - member-vnf-index: oai-5g-basic
-#       additionalParamsForKdu:
-#         - kdu_name: oai-5g-basic
-#           additionalParams:
-#             oai-traffic-server:
-#               nfimage:
-#                 version: <tag>
+# The NS configuration: it maps the management network of the NS to a network of the VIM account and sets chart values.
+# MySQL's liveness probe waits as long as the NS monitor (900 s). Its first start initialises the data directory, which took 469 s
+# on a lab VM that already had the images, and a kill in the middle leaves a data directory MySQL cannot start from.
 vld:
   - name: mgmtnet
     vim-network-name: internal
+additionalParamsForVnf:
+  - member-vnf-index: oai-5g-basic
+    additionalParamsForKdu:
+      - kdu_name: oai-5g-basic
+        additionalParams:
+          mysql:
+            livenessProbe:
+              initialDelaySeconds: 900

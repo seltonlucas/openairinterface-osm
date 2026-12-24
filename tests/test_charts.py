@@ -3,6 +3,7 @@ import ast
 import hashlib
 import io
 import json
+import re
 import shutil
 import subprocess
 import tarfile
@@ -76,6 +77,53 @@ def kdu_values(kdu="oai-5g-basic"):
             if item.get("kdu_name") == kdu:
                 return item.get("additionalParams") or {}
     return {}
+
+
+IMAGE_LIST = ROOT / "oai" / "oai-5g-basic" / "images.txt"
+# A fully qualified reference with a tag: what containerd stores and what the VM image build pulls.
+QUALIFIED = re.compile(r"^[a-z0-9-]+(\.[a-z0-9-]+)+(:[0-9]+)?(/[a-z0-9._-]+)+:[A-Za-z0-9._-]+(@sha256:[0-9a-f]{64})?$")
+
+
+def qualified(reference):
+    """The reference after Docker's normalisation, which containerd applies to the image a pod names."""
+    name, _, digest = reference.partition("@")
+    tag = ""
+    if ":" in name.rsplit("/", 1)[-1]:
+        name, tag = name.rsplit(":", 1)
+    first, _, rest = name.partition("/")
+    if not rest or ("." not in first and ":" not in first and first != "localhost"):
+        first, rest = "docker.io", name
+    if first == "docker.io" and "/" not in rest:
+        rest = "library/" + rest
+    tag = tag or ("" if digest else "latest")
+    return first + "/" + rest + (":" + tag if tag else "") + ("@" + digest if digest else "")
+
+
+def image_list():
+    lines = [line.strip() for line in IMAGE_LIST.read_text(encoding="utf-8").splitlines()]
+    return [line for line in lines if line and not line.startswith("#")]
+
+
+def pod_images(documents):
+    """Every image a rendered workload starts, init containers included."""
+    found = []
+    for item in documents:
+        spec = item.get("spec") or {}
+        if item.get("kind") == "CronJob":
+            spec = spec.get("jobTemplate", {}).get("spec", {})
+        pod = spec if item.get("kind") == "Pod" else spec.get("template", {}).get("spec", {})
+        for key in ("initContainers", "containers"):
+            found += [container["image"] for container in pod.get(key) or []]
+    return found
+
+
+def render_with_params():
+    """helm template of the packaged chart with the values params.yaml gives OSM."""
+    with tempfile.TemporaryDirectory() as scratch:
+        path = Path(scratch) / "values.yaml"
+        path.write_text(yaml.safe_dump(kdu_values()), encoding="utf-8")
+        return subprocess.run(["helm", "template", "check", str(ROOT / "packages" / "oai-5g-basic-v2.2.tgz"), "--kube-version", "v1.26.0",
+                               "-f", str(path)], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120)
 
 
 class Scratch(unittest.TestCase):
@@ -252,6 +300,29 @@ class BuildTests(Scratch):
                 self.assertEqual(self.snapshot(), self.before)
 
 
+class ImageListTests(unittest.TestCase):
+    def test_references_are_normalised_as_docker_does(self):
+        digest = "sha256:" + "a" * 64
+        cases = {
+            "busybox:1.29": "docker.io/library/busybox:1.29",
+            "busybox": "docker.io/library/busybox:latest",
+            "docker.io/mysql:9.0.1": "docker.io/library/mysql:9.0.1",
+            "oaisoftwarealliance/ims:latest": "docker.io/oaisoftwarealliance/ims:latest",
+            "quay.io/org/tool": "quay.io/org/tool:latest",
+            "localhost:5000/tool:1": "localhost:5000/tool:1",
+            "org/tool@" + digest: "docker.io/org/tool@" + digest,
+        }
+        for reference, expected in cases.items():
+            with self.subTest(reference=reference):
+                self.assertEqual(qualified(reference), expected)
+
+    def test_the_list_is_fully_qualified_sorted_and_unique(self):
+        images = image_list()
+        self.assertTrue(images, "images.txt lists no image")
+        self.assertEqual([image for image in images if not QUALIFIED.match(image)], [])
+        self.assertEqual(images, sorted(set(images)))
+
+
 class MysqlStartTests(unittest.TestCase):
     """MySQL 9 initialises its data directory before it answers a ping. On the lab's VMs that took longer than the chart's 50 s plus
     three failed liveness probes, and the kill in the middle left a data directory MySQL can no longer start from."""
@@ -295,18 +366,21 @@ class RenderTests(unittest.TestCase):
 
 
     def test_the_params_reach_the_rendered_mysql_probe(self):
-        values = kdu_values()
-        expected = values.get("mysql", {}).get("livenessProbe", {}).get("initialDelaySeconds")
+        expected = kdu_values().get("mysql", {}).get("livenessProbe", {}).get("initialDelaySeconds")
         self.assertIsNotNone(expected, "params.yaml sets no mysql liveness delay")
-        with tempfile.TemporaryDirectory() as scratch:
-            path = Path(scratch) / "values.yaml"
-            path.write_text(yaml.safe_dump(values), encoding="utf-8")
-            done = subprocess.run(["helm", "template", "check", str(ROOT / "packages" / "oai-5g-basic-v2.2.tgz"), "--kube-version", "v1.26.0",
-                                   "-f", str(path)], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120)
+        done = render_with_params()
         self.assertEqual(done.returncode, 0, done.stderr[-400:])
         probes = [container.get("livenessProbe") or {} for item in yaml.safe_load_all(done.stdout) if item and item.get("kind") == "Deployment"
                   for container in item["spec"]["template"]["spec"]["containers"] if container.get("image", "").startswith("docker.io/mysql")]
         self.assertEqual([probe.get("initialDelaySeconds") for probe in probes], [expected])
+
+    def test_images_txt_lists_every_image_the_chart_starts(self):
+        done = render_with_params()
+        self.assertEqual(done.returncode, 0, done.stderr[-400:])
+        started = {qualified(image) for image in pod_images(item for item in yaml.safe_load_all(done.stdout) if item)}
+        self.assertTrue(started, "the chart starts no container")
+        self.assertEqual(image_list(), sorted(started))
+
 
 if __name__ == "__main__":
     unittest.main()

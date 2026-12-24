@@ -1,0 +1,17 @@
+# Images the oai-5g-basic chart starts with params.yaml, fully qualified and sorted (one per line, '#' starts a comment).
+# tests/test_charts.py keeps this list equal to the rendered chart; the VM image build can preload it.
+docker.io/library/busybox:1.29
+docker.io/library/busybox:latest
+docker.io/library/mysql:9.0.1
+docker.io/mikefarah/yq:4.47.2
+docker.io/oaisoftwarealliance/ims:latest
+docker.io/oaisoftwarealliance/oai-amf:v2.2.0
+docker.io/oaisoftwarealliance/oai-ausf:v2.2.0
+docker.io/oaisoftwarealliance/oai-lmf:v2.2.0
+docker.io/oaisoftwarealliance/oai-nrf:v2.2.0
+docker.io/oaisoftwarealliance/oai-smf:v2.2.0
+docker.io/oaisoftwarealliance/oai-tcpdump-init:alpine-3.20
+docker.io/oaisoftwarealliance/oai-udm:v2.2.0
+docker.io/oaisoftwarealliance/oai-udr:v2.2.0
+docker.io/oaisoftwarealliance/oai-upf:v2.2.0
+docker.io/oaisoftwarealliance/trf-gen-cn5g:latest

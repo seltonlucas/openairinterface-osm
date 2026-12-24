@@ -36,3 +36,7 @@ The chart pins the OAI functions to `v2.2.0`, MySQL to `9.0.1` and the UPF init 
 | `oaisoftwarealliance/ims:latest` | the chart template | a change to the chart |
 
 Chart values go under `additionalParamsForVnf` in the NS configuration; see `oai/oai-5g-basic/params.yaml`, which also gives MySQL time for its first start.
+
+## Image list
+
+`oai/oai-5g-basic/images.txt` lists every image the chart starts with `params.yaml`, fully qualified as containerd names them. A test keeps it equal to the rendered chart (it runs when `helm` is installed). The VM image build of `packer_free5gc` reads it (`preload_images_file`) to bake the images into MicroK8s, so the VM starts the core without pulling; in such an image the floating tags above run the digests recorded at build time.

@@ -40,8 +40,9 @@ def add(archive, name, text):
     archive.addfile(info, io.BytesIO(data))
 
 
-def write_package(directory, chart, version="v1.0", dependencies=(), embed="directory", inner_name=None):
-    """A package file that looks like helm's: <chart>/Chart.yaml, with the dependencies below <chart>/charts/."""
+def write_package(directory, chart, version="v1.0", dependencies=(), embed="directory", inner_name=None, files=None):
+    """A package file that looks like helm's: <chart>/Chart.yaml, with the dependencies below <chart>/charts/ and files, a mapping of
+    paths below <chart>/ to their texts."""
     meta = {"apiVersion": "v2", "name": inner_name or chart, "version": version}
     if dependencies:
         meta["dependencies"] = [{"name": name, "version": version} for name in dependencies]
@@ -54,6 +55,8 @@ def write_package(directory, chart, version="v1.0", dependencies=(), embed="dire
                 add(archive, "%s/charts/%s/Chart.yaml" % (chart, name), "name: " + name + "\n")
             else:
                 add(archive, "%s/charts/%s-%s.tgz" % (chart, name, version), "x")
+        for name, text in (files or {}).items():
+            add(archive, "%s/%s" % (chart, name), text)
     return path
 
 
@@ -80,8 +83,11 @@ def kdu_values(kdu="oai-5g-basic"):
 
 
 IMAGE_LIST = ROOT / "oai" / "oai-5g-basic" / "images.txt"
-# A fully qualified reference with a tag: what containerd stores and what the VM image build pulls.
-QUALIFIED = re.compile(r"^[a-z0-9-]+(\.[a-z0-9-]+)+(:[0-9]+)?(/[a-z0-9._-]+)+:[A-Za-z0-9._-]+(@sha256:[0-9a-f]{64})?$")
+# A fully qualified reference with a tag, a digest or both: what containerd stores and what the VM image build pulls.
+QUALIFIED = re.compile(r"^[a-z0-9-]+(\.[a-z0-9-]+)+(:[0-9]+)?(/[a-z0-9._-]+)+(:[A-Za-z0-9._-]+(@sha256:[0-9a-f]{64})?|@sha256:[0-9a-f]{64})$")
+# A patch for the tests: the template of the scratch chart and what the patch makes of it.
+TEMPLATE, PATCHED = "image: demo:latest\n", "image: docker.io/library/demo@sha256:" + "0" * 64 + "\n"
+PATCH = {"file": "demo/templates/deployment.yaml", "old": TEMPLATE.strip(), "new": PATCHED.strip()}
 
 
 def qualified(reference):
@@ -104,8 +110,8 @@ def image_list():
     return [line for line in lines if line and not line.startswith("#")]
 
 
-def pod_images(documents):
-    """Every image a rendered workload starts, init containers included."""
+def pod_containers(documents):
+    """Every container a rendered workload starts, init containers included."""
     found = []
     for item in documents:
         spec = item.get("spec") or {}
@@ -113,8 +119,22 @@ def pod_images(documents):
             spec = spec.get("jobTemplate", {}).get("spec", {})
         pod = spec if item.get("kind") == "Pod" else spec.get("template", {}).get("spec", {})
         for key in ("initContainers", "containers"):
-            found += [container["image"] for container in pod.get(key) or []]
+            found += pod.get(key) or []
     return found
+
+
+def pod_images(documents):
+    return [container["image"] for container in pod_containers(documents)]
+
+
+def default_pull_policy(reference):
+    """The imagePullPolicy Kubernetes sets for a container that names none: Always for the tag latest, or for no tag and no digest;
+    IfNotPresent otherwise, so a reference by digest alone is IfNotPresent (pkg/apis/core/v1/defaults.go of Kubernetes)."""
+    name, _, digest = reference.partition("@")
+    tag = name.rsplit(":", 1)[1] if ":" in name.rsplit("/", 1)[-1] else ""
+    if not tag and not digest:
+        tag = "latest"
+    return "Always" if tag == "latest" else "IfNotPresent"
 
 
 def render_with_params():
@@ -140,7 +160,7 @@ class RepositoryTests(unittest.TestCase):
         self.assertEqual(charts.check(ROOT), [])
 
     def test_the_pin_is_valid(self):
-        self.assertEqual(set(charts.load_pin(ROOT)), {"source", "commit", "directory", "charts"})
+        self.assertEqual(set(charts.load_pin(ROOT)), {"source", "commit", "directory", "charts", "patches"})
 
 
 class PinTests(Scratch):
@@ -164,6 +184,27 @@ class PinTests(Scratch):
     def test_a_missing_pin_is_refused(self):
         with self.assertRaises(charts.ChartError):
             charts.load_pin(self.root)
+
+    def test_a_pin_without_patches_has_none(self):
+        write_pin(self.root)
+        self.assertEqual(charts.load_pin(self.root)["patches"], [])
+
+    def test_a_bad_patch_is_refused(self):
+        cases = {
+            "not a list": PATCH,
+            "missing key": [{"file": PATCH["file"], "old": PATCH["old"]}],
+            "extra key": [dict(PATCH, why="x")],
+            "file outside the directory": [dict(PATCH, file="../demo/x.yaml")],
+            "absolute file": [dict(PATCH, file="/etc/x.yaml")],
+            "empty old text": [dict(PATCH, old=" ")],
+            "new text that keeps the old one": [dict(PATCH, new=PATCH["old"] + " # pinned")],
+            "the same patch twice": [PATCH, PATCH],
+        }
+        for label, patches in cases.items():
+            with self.subTest(label):
+                write_pin(self.root, patches=patches)
+                with self.assertRaises(charts.ChartError):
+                    charts.load_pin(self.root)
 
 
 class CheckTests(Scratch):
@@ -224,12 +265,27 @@ class CheckTests(Scratch):
     def test_a_missing_index_is_reported(self):
         self.assertIn("index.yaml", self.problems())
 
+    def test_a_package_that_carries_each_patch_has_no_problem(self):
+        write_pin(self.root, patches=[dict(PATCH, file="sub/templates/deployment.yaml")])
+        self.good(files={"charts/sub/templates/deployment.yaml": PATCHED})
+        self.assertEqual(charts.check(self.root), [])
+
+    def test_a_package_without_a_patch_of_the_pin_is_reported(self):
+        write_pin(self.root, patches=[dict(PATCH, file="sub/templates/deployment.yaml")])
+        self.good(files={"charts/sub/templates/deployment.yaml": TEMPLATE})
+        self.assertIn("carries the upstream text", self.problems())
+
+    def test_a_patch_of_a_file_in_no_package_is_reported(self):
+        write_pin(self.root, patches=[dict(PATCH, file="other/templates/deployment.yaml")])
+        self.good()
+        self.assertIn("in no package", self.problems())
+
 
 class FakeHelm:
     """Stands in for git and helm: records the calls and writes what helm would write."""
 
     def __init__(self, head=COMMIT, dirty="", fail=None):
-        self.head, self.dirty, self.fail, self.calls = head, dirty, fail, []
+        self.head, self.dirty, self.fail, self.calls, self.template = head, dirty, fail, [], None
 
     def __call__(self, command, cwd=None):
         self.calls.append((command, cwd))
@@ -240,7 +296,10 @@ class FakeHelm:
                 return 1, "boom"
             chart = command[2]
             assert (Path(cwd) / chart / "Chart.yaml").is_file(), "helm must run where the chart is"
-            write_package(command[command.index("--destination") + 1], chart, "v2.2", dependencies=("sub",))
+            template = Path(cwd) / chart / "templates" / "deployment.yaml"
+            self.template = template.read_text(encoding="utf-8") if template.is_file() else None
+            files = {"templates/deployment.yaml": self.template} if self.template is not None else None
+            write_package(command[command.index("--destination") + 1], chart, "v2.2", dependencies=("sub",), files=files)
             return 0, ""
         if command[1:3] == ["repo", "index"]:
             if self.fail == "index":
@@ -258,6 +317,9 @@ class BuildTests(Scratch):
         self.source = self.base / "upstream"
         (self.source / "core" / "demo").mkdir(parents=True)
         (self.source / "core" / "demo" / "Chart.yaml").write_text("name: demo\n", encoding="utf-8")
+        (self.source / "core" / "demo" / "templates").mkdir()
+        self.template = self.source / "core" / "demo" / "templates" / "deployment.yaml"
+        self.template.write_text(TEMPLATE, encoding="utf-8")
         write_pin(self.root)
         stale = write_package(self.root / "packages", "demo", "v1.0")
         write_index(self.root / "packages", "demo", "v1.0", stale)
@@ -292,6 +354,29 @@ class BuildTests(Scratch):
             charts.build(self.source, self.root, runner=FakeHelm(dirty=" M demo/values.yaml\n"))
         self.assertEqual(self.snapshot(), self.before)
 
+    def test_build_patches_the_copy_and_the_package_passes_the_check(self):
+        write_pin(self.root, patches=[PATCH])
+        fake = FakeHelm()
+        charts.build(self.source, self.root, runner=fake)
+        self.assertEqual(fake.template, PATCHED, "helm did not package the patched file")
+        self.assertEqual(self.template.read_text(encoding="utf-8"), TEMPLATE, "the checkout was changed")
+        self.assertEqual(charts.check(self.root), [])
+
+    def test_a_patch_that_does_not_match_once_is_refused_before_helm_runs(self):
+        cases = {"old text missing": "image: other\n", "old text twice": TEMPLATE * 2, "file missing": None}
+        for label, text in cases.items():
+            with self.subTest(label):
+                if text is None:
+                    self.template.unlink()
+                else:
+                    self.template.write_text(text, encoding="utf-8")
+                write_pin(self.root, patches=[PATCH])
+                fake = FakeHelm()
+                with self.assertRaises(charts.ChartError):
+                    charts.build(self.source, self.root, runner=fake)
+                self.assertEqual(self.snapshot(), self.before)
+                self.assertTrue(all(command[0] == "git" for command, _ in fake.calls), "helm must not run")
+
     def test_a_failed_helm_leaves_the_packages_as_they_were(self):
         for stage in ("package", "index"):
             with self.subTest(stage):
@@ -316,11 +401,43 @@ class ImageListTests(unittest.TestCase):
             with self.subTest(reference=reference):
                 self.assertEqual(qualified(reference), expected)
 
+    def test_a_reference_is_qualified_with_a_tag_a_digest_or_both(self):
+        digest = "@sha256:" + "a" * 64
+        for reference in ("docker.io/library/busybox:1.29", "docker.io/org/tool" + digest, "docker.io/org/tool:1" + digest):
+            with self.subTest(reference=reference):
+                self.assertRegex(reference, QUALIFIED)
+        for reference in ("docker.io/library/busybox", "busybox:1.29", "docker.io/org/tool@sha256:abc"):
+            with self.subTest(reference=reference):
+                self.assertNotRegex(reference, QUALIFIED)
+
+    def test_kubernetes_pulls_again_only_a_latest_or_untagged_reference(self):
+        digest = "@sha256:" + "a" * 64
+        cases = {"busybox": "Always", "busybox:latest": "Always", "busybox:latest" + digest: "Always", "busybox:1.29": "IfNotPresent",
+                 "busybox" + digest: "IfNotPresent", "localhost:5000/tool": "Always", "localhost:5000/tool:1": "IfNotPresent"}
+        for reference, expected in cases.items():
+            with self.subTest(reference=reference):
+                self.assertEqual(default_pull_policy(reference), expected)
+
     def test_the_list_is_fully_qualified_sorted_and_unique(self):
         images = image_list()
         self.assertTrue(images, "images.txt lists no image")
         self.assertEqual([image for image in images if not QUALIFIED.match(image)], [])
         self.assertEqual(images, sorted(set(images)))
+
+
+class ImsImageTests(unittest.TestCase):
+    """The ims template names its image without a pull policy. With the tag latest Kubernetes asks the registry at every start, even
+    on a VM whose image holds it (10.7 s in the chain of 2026-12-24); named by digest, the VM's copy is used."""
+
+    def test_the_packaged_ims_names_its_image_by_digest(self):
+        with tarfile.open(ROOT / "packages" / "oai-5g-basic-v2.2.tgz") as archive:
+            template = archive.extractfile("oai-5g-basic/charts/ims/templates/deployment.yaml").read().decode("utf-8")
+        images = re.findall(r"^\s*image:\s*(\S+)\s*$", template, re.M)
+        self.assertEqual(len(images), 1, images)
+        self.assertRegex(images[0], r"^docker\.io/oaisoftwarealliance/ims@sha256:[0-9a-f]{64}$")
+        self.assertNotIn("imagePullPolicy", template, "the template sets a policy now: check that it is not Always")
+        self.assertEqual(default_pull_policy(images[0]), "IfNotPresent")
+        self.assertIn(images[0], image_list())
 
 
 class MysqlStartTests(unittest.TestCase):
@@ -373,6 +490,15 @@ class RenderTests(unittest.TestCase):
         probes = [container.get("livenessProbe") or {} for item in yaml.safe_load_all(done.stdout) if item and item.get("kind") == "Deployment"
                   for container in item["spec"]["template"]["spec"]["containers"] if container.get("image", "").startswith("docker.io/mysql")]
         self.assertEqual([probe.get("initialDelaySeconds") for probe in probes], [expected])
+
+    def test_no_container_asks_the_registry_at_every_start(self):
+        done = render_with_params()
+        self.assertEqual(done.returncode, 0, done.stderr[-400:])
+        containers = pod_containers(item for item in yaml.safe_load_all(done.stdout) if item)
+        self.assertTrue(containers, "the chart starts no container")
+        always = [container["image"] for container in containers
+                  if (container.get("imagePullPolicy") or default_pull_policy(container["image"])) == "Always"]
+        self.assertEqual(always, [])
 
     def test_images_txt_lists_every_image_the_chart_starts(self):
         done = render_with_params()

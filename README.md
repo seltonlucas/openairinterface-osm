@@ -41,7 +41,7 @@ The terms P1, core, group, VIM, NS and gate are defined in the glossary of the P
 | `.github/workflows/` | `Deploy functions`, `OSM teardown` and `ODIM guard offline tests`. |
 | `oai/` | VNFD, NSD and NS parameters. `oai/oai-5g-basic/` is the network service the workflow onboards. |
 | `packages/` | The Helm package of the OAI core and `index.yaml`. GitHub Pages serves them as the Helm repository `oai`. |
-| `charts.json` | The upstream chart repository and the commit the package was built from. |
+| `charts.json` | The upstream chart repository, the commit the package was built from and the changes made to it. |
 | `scripts/` | The tools the workflows call, run as `python3 -m scripts.<name>`. `odim_charts` builds `packages/`. The others are the OSM tooling of the free5GC repository (commit 8a90b6a), which does not know the core; the default NS name is the one change. |
 | `tests/` | The offline tests. |
 | `NOTICE`, `LICENSES/` | The origin and the licenses of the packaged charts. |

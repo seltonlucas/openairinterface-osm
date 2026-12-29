@@ -3,9 +3,10 @@
     python3 -m scripts.odim_charts build --source CHECKOUT [--helm helm]
     python3 -m scripts.odim_charts check
 
-charts.json pins the upstream chart repository and the commit the charts come from. build packages each listed chart, with its
-sub-charts, from a clean checkout of that commit and replaces packages/ only when every chart was built. check needs no helm: it
-compares packages/ with index.yaml and the pin.
+charts.json pins the upstream chart repository and the commit the charts come from, and lists the changes made to upstream files
+(patches). build packages each listed chart, with its sub-charts, from a clean checkout of that commit with the patches applied to a
+copy, and replaces packages/ only when every chart was built. check needs no helm: it compares packages/ with index.yaml and the pin,
+patches included.
 """
 import argparse
 import hashlib
@@ -22,6 +23,8 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 PIN_KEYS = {"source", "commit", "directory", "charts"}
+OPTIONAL_KEYS = {"patches"}
+PATCH_KEYS = {"file", "old", "new"}
 COMMIT = re.compile(r"[0-9a-f]{40}")
 CHART = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
 SOURCE = re.compile(r"https://[A-Za-z0-9._/-]+")
@@ -39,8 +42,8 @@ def load_pin(root=ROOT):
         pin = json.loads((Path(root) / "charts.json").read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
         raise ChartError("charts.json cannot be read: %s" % error) from None
-    if not isinstance(pin, dict) or set(pin) != PIN_KEYS:
-        raise ChartError("charts.json must have exactly the keys " + ", ".join(sorted(PIN_KEYS)))
+    if not isinstance(pin, dict) or not PIN_KEYS <= set(pin) <= PIN_KEYS | OPTIONAL_KEYS:
+        raise ChartError("charts.json must have the keys %s and may have %s" % (", ".join(sorted(PIN_KEYS)), ", ".join(sorted(OPTIONAL_KEYS))))
     if not isinstance(pin["source"], str) or not SOURCE.fullmatch(pin["source"]):
         raise ChartError("source must be an https URL")
     if not isinstance(pin["commit"], str) or not COMMIT.fullmatch(pin["commit"]):
@@ -51,7 +54,42 @@ def load_pin(root=ROOT):
     names = pin["charts"]
     if not isinstance(names, list) or not names or not all(isinstance(name, str) and CHART.fullmatch(name) for name in names) or len(set(names)) != len(names):
         raise ChartError("charts must be a nonempty list of distinct chart names")
+    pin["patches"] = load_patches(pin.get("patches", []))
     return pin
+
+
+def load_patches(patches):
+    """The validated patches: each replaces one text, found exactly once, in one file below the chart directory."""
+    if not isinstance(patches, list):
+        raise ChartError("patches must be a list")
+    seen = set()
+    for number, patch in enumerate(patches, 1):
+        if not isinstance(patch, dict) or set(patch) != PATCH_KEYS:
+            raise ChartError("patch %d must have exactly the keys %s" % (number, ", ".join(sorted(PATCH_KEYS))))
+        name, old, new = patch["file"], patch["old"], patch["new"]
+        if not isinstance(name, str) or not DIRECTORY.fullmatch(name) or ".." in name.split("/"):
+            raise ChartError("patch %d: file must be a relative path inside the chart directory" % number)
+        if not all(isinstance(text, str) and text.strip() for text in (old, new)) or old in new:
+            raise ChartError("patch %d: old and new must be nonempty texts, and new must not contain old" % number)
+        if (name, old) in seen:
+            raise ChartError("patch %d repeats an earlier patch" % number)
+        seen.add((name, old))
+    return patches
+
+
+def apply_patches(tree, patches):
+    """Replace the old text of each patch, which must occur exactly once, in a copy of the chart directory."""
+    for patch in patches:
+        path = Path(tree) / patch["file"]
+        try:
+            data = path.read_bytes()
+        except OSError:
+            raise ChartError("patch of %s: the file is not in the chart directory" % patch["file"]) from None
+        old, new = patch["old"].encode("utf-8"), patch["new"].encode("utf-8")
+        count = data.count(old)
+        if count != 1:
+            raise ChartError("patch of %s: the old text occurs %d times, not once" % (patch["file"], count))
+        path.write_bytes(data.replace(old, new))
 
 
 def run(command, cwd=None):
@@ -77,6 +115,7 @@ def build(source, root=ROOT, helm="helm", runner=run):
     with tempfile.TemporaryDirectory() as scratch:
         work, built = Path(scratch) / "tree", Path(scratch) / "packages"
         shutil.copytree(source / pin["directory"], work)  # helm writes charts/ and Chart.lock, so it works on a copy
+        apply_patches(work, pin["patches"])
         built.mkdir()
         for chart in pin["charts"]:
             code, output = runner([helm, "package", chart, "--dependency-update", "--destination", str(built)], cwd=str(work))
@@ -109,6 +148,13 @@ def read_chart(path, chart):
         return yaml.safe_load(archive.extractfile(chart + "/Chart.yaml").read().decode("utf-8")), names
 
 
+def patched_files(path, patch):
+    """The contents of the package members that are the file of a patch: a file of the chart itself or of a sub-chart."""
+    with tarfile.open(path, "r:gz") as archive:
+        return [archive.extractfile(member).read().decode("utf-8", "replace") for member in archive.getmembers()
+                if member.isfile() and (member.name == patch["file"] or member.name.endswith("/charts/" + patch["file"]))]
+
+
 def embedded(names, chart, dependency):
     """True when the package carries the dependency, as a directory or as an archive."""
     prefix = "%s/charts/%s" % (chart, dependency)
@@ -133,7 +179,7 @@ def check(root=ROOT):
     problems = []
     if sorted(entries) != sorted(pin["charts"]):
         problems.append("the index lists %s but charts.json lists %s" % (sorted(entries), sorted(pin["charts"])))
-    listed = set()
+    listed, readable = set(), []
     for name, versions in sorted(entries.items()):
         if not isinstance(versions, list) or len(versions) != 1 or not isinstance(versions[0], dict):
             problems.append("%s: the index must list exactly one version" % name)
@@ -159,10 +205,18 @@ def check(root=ROOT):
         if not isinstance(chart, dict) or chart.get("name") != name or str(chart.get("version")) != str(entry.get("version")):
             problems.append("%s: Chart.yaml of %s disagrees with the index entry" % (name, url))
             continue
+        readable.append(path)
         for dependency in chart.get("dependencies") or []:
             wanted = dependency.get("name") if isinstance(dependency, dict) else None
             if not wanted or not embedded(names, name, wanted):
                 problems.append("%s: the dependency %s is not inside %s" % (name, wanted, url))
+    for patch in pin["patches"]:
+        found = [(path.name, text) for path in readable for text in patched_files(path, patch)]
+        if not found:
+            problems.append("patch of %s: the file is in no package" % patch["file"])
+        for url, text in found:
+            if patch["old"] in text or patch["new"] not in text:
+                problems.append("patch of %s: %s carries the upstream text, not the patch" % (patch["file"], url))
     for stray in sorted(item.name for item in packages.glob("*.tgz") if item.name not in listed):
         problems.append("%s is in packages/ but not listed in the index" % stray)
     return problems

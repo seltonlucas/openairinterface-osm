@@ -3,7 +3,7 @@ entries:
   oai-5g-basic:
   - apiVersion: v2
     appVersion: v2.2
-    created: "2026-12-14T13:56:02.003489451-03:00"
+    created: "2026-12-29T14:44:38.912842361Z"
     dependencies:
     - condition: mysql.enabled
       name: mysql
@@ -50,7 +50,7 @@ entries:
       repository: file://../ims
       version: 20.6.0
     description: OAI 5G Release 16 Core Network
-    digest: 91b2f8a86c6a6374fdee1bce2a6eb2dc869c2302804f40a317e551db29b584ae
+    digest: a23023c99732413a46b75b763abdef13f115cf6989733b78a428d06b0a08f9fc
     icon: http://www.openairinterface.org/wp-content/uploads/2015/06/cropped-oai_final_logo.png
     keywords:
     - 5GCN
@@ -71,4 +71,4 @@ entries:
     urls:
     - oai-5g-basic-v2.2.tgz
     version: v2.2
-generated: "2026-12-14T13:56:02.000200812-03:00"
+generated: "2026-12-29T14:44:38.909652913Z"

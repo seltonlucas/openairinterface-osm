@@ -4,5 +4,12 @@
   "directory": "oai-5g-core",
   "charts": [
     "oai-5g-basic"
+  ],
+  "patches": [
+    {
+      "file": "ims/templates/deployment.yaml",
+      "old": "image: oaisoftwarealliance/ims:latest",
+      "new": "image: docker.io/oaisoftwarealliance/ims@sha256:54f6677da066128be3f2035a8c1a2e9a0439c8095f9a99199f72a3ebb05da0aa"
+    }
   ]
 }

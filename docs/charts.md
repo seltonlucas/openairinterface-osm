@@ -31,7 +31,18 @@ A patch replaces one text in one file below `directory`; `build` stops when the 
 
 | File | Change | Why |
 |---|---|---|
-| `ims/templates/deployment.yaml` | `oaisoftwarealliance/ims:latest` becomes `docker.io/oaisoftwarealliance/ims@sha256:54f6677d...` | Docker Hub publishes no version tag of this image, only `latest`, `noble` and `latest-arm-v2`, and the template sets no pull policy. With the tag `latest` Kubernetes asks the registry at every start of the pod, even on a VM whose image holds it; named by digest, it uses the copy on the VM (`IfNotPresent`). The digest is the image `latest` pointed to when the OAI VM image was built. |
+| `ims/templates/deployment.yaml` | `oaisoftwarealliance/ims:latest` becomes `ghcr.io/seltonlucas/oai-ims@sha256:54f6677d...` | Docker Hub publishes no version tag of this image, only `latest`, `noble` and `latest-arm-v2`, and the template sets no pull policy. With the tag `latest` Kubernetes asks the registry at every start of the pod, even on a VM whose image holds it; named by digest, it uses the copy on the VM (`IfNotPresent`). The image is a copy of the one `latest` pointed to when the OAI VM image was built ([the IMS copy](#the-ims-copy)). |
+
+## The IMS copy
+
+`ghcr.io/seltonlucas/oai-ims` holds an unchanged copy of `docker.io/oaisoftwarealliance/ims` as `latest` pointed to on 2025-12-15: OpenAirInterface's build of Asterisk 20.6.0 on Ubuntu 24.04, for amd64 and arm64. Its tag is `20.6.0-20251215` and its digest is the one Docker Hub gives, `sha256:54f6677da066128be3f2035a8c1a2e9a0439c8095f9a99199f72a3ebb05da0aa`. The copy keeps the image the chain ran available when OAI moves `latest` and removes the old image. The package is public, so neither the VM image build nor the cluster needs a credential to pull it.
+
+The copy was made with [crane](https://github.com/google/go-containerregistry/blob/main/cmd/crane/README.md), logged in to ghcr.io with a token that has `write:packages`. The same commands make it again or check it; the second prints the digest above:
+
+```
+crane copy docker.io/oaisoftwarealliance/ims@sha256:54f6677da066128be3f2035a8c1a2e9a0439c8095f9a99199f72a3ebb05da0aa ghcr.io/seltonlucas/oai-ims:20.6.0-20251215
+crane digest ghcr.io/seltonlucas/oai-ims:20.6.0-20251215
+```
 
 ## Floating images
 

@@ -427,14 +427,17 @@ class ImageListTests(unittest.TestCase):
 
 class ImsImageTests(unittest.TestCase):
     """The ims template names its image without a pull policy. With the tag latest Kubernetes asks the registry at every start, even
-    on a VM whose image holds it (10.7 s in the chain of 2026-12-24); named by digest, the VM's copy is used."""
+    on a VM whose image holds it (10.7 s in the chain of 2026-12-24); named by digest, the VM's copy is used. The digest names a copy
+    on ghcr.io of the image latest pointed to, which stays when OAI moves latest; docs/charts.md says how it was made."""
 
     def test_the_packaged_ims_names_its_image_by_digest(self):
         with tarfile.open(ROOT / "packages" / "oai-5g-basic-v2.2.tgz") as archive:
             template = archive.extractfile("oai-5g-basic/charts/ims/templates/deployment.yaml").read().decode("utf-8")
         images = re.findall(r"^\s*image:\s*(\S+)\s*$", template, re.M)
         self.assertEqual(len(images), 1, images)
-        self.assertRegex(images[0], r"^docker\.io/oaisoftwarealliance/ims@sha256:[0-9a-f]{64}$")
+        self.assertRegex(images[0], r"^ghcr\.io/seltonlucas/oai-ims@sha256:[0-9a-f]{64}$")
+        docs = (ROOT / "docs" / "charts.md").read_text(encoding="utf-8")
+        self.assertTrue(images[0].split("@")[1] in docs, "docs/charts.md names another digest")
         self.assertNotIn("imagePullPolicy", template, "the template sets a policy now: check that it is not Always")
         self.assertEqual(default_pull_policy(images[0]), "IfNotPresent")
         self.assertIn(images[0], image_list())

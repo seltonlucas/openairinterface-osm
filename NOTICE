@@ -4,4 +4,4 @@ packages/ holds a Helm package built from the OpenAirInterface chart repository,
 
 The files of that repository carry SPDX license identifiers. MIT and LicenseRef-CSSL-1.0 (the Collaborative Standards Software License v1.0, used for the OAI configuration files) have their texts in LICENSES/. The mysql chart comes from https://github.com/helm/charts and is licensed under Apache-2.0, https://www.apache.org/licenses/LICENSE-2.0; the NOTICE file of the OAI repository says the same.
 
-The container images the charts deploy are not part of this repository.
+The container images the charts deploy are not part of this repository. The chart names the IMS image by an unchanged copy of OpenAirInterface's docker.io/oaisoftwarealliance/ims at ghcr.io/seltonlucas/oai-ims; docs/charts.md says how it was made.

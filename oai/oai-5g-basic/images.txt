@@ -4,7 +4,6 @@ docker.io/library/busybox:1.29
 docker.io/library/busybox:latest
 docker.io/library/mysql:9.0.1
 docker.io/mikefarah/yq:4.47.2
-docker.io/oaisoftwarealliance/ims@sha256:54f6677da066128be3f2035a8c1a2e9a0439c8095f9a99199f72a3ebb05da0aa
 docker.io/oaisoftwarealliance/oai-amf:v2.2.0
 docker.io/oaisoftwarealliance/oai-ausf:v2.2.0
 docker.io/oaisoftwarealliance/oai-lmf:v2.2.0
@@ -15,3 +14,4 @@ docker.io/oaisoftwarealliance/oai-udm:v2.2.0
 docker.io/oaisoftwarealliance/oai-udr:v2.2.0
 docker.io/oaisoftwarealliance/oai-upf:v2.2.0
 docker.io/oaisoftwarealliance/trf-gen-cn5g:latest
+ghcr.io/seltonlucas/oai-ims@sha256:54f6677da066128be3f2035a8c1a2e9a0439c8095f9a99199f72a3ebb05da0aa
